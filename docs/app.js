@@ -71,58 +71,132 @@ function showNotice(s,sticky=false) {
   const n=$('#notice');n.textContent=s;n.hidden=false;
   clearTimeout(toastTimer); if(!sticky)toastTimer=setTimeout(()=>n.hidden=true,3500);
 }
-async function json(path,sha) {
+// The only remote targets are read-only JSON in this project's public data branch.
+const rawRoot='https://raw.githubusercontent.com/playerC0419/quant-desk-mirror/live/';
+const apiRoot='https://api.github.com/repos/playerC0419/quant-desk-mirror/contents/';
+let source='live',fallbackUntil=0;
+const validHash=h=>/^[a-f0-9]{14}$/.test(h);
+async function readJSON(address,sha,api=false) {
+  const control=new AbortController();
+  const stop=setTimeout(()=>control.abort(),sha?13000:7000);
+  try {
+    const response=await fetch(address,{cache:sha?'default':'no-cache',credentials:'omit',redirect:'error',
+        referrerPolicy:'no-referrer',signal:control.signal,
+        headers:api?{'Accept':'application/vnd.github.raw+json'}:{}});
+    if(!response.ok) {
+      if(api&&(response.status===403||response.status===429))fallbackUntil=Date.now()+300000;
+      throw Error('data unavailable');
+    }
+    const body=await response.arrayBuffer();
+    if(body.byteLength>1600000)throw Error('data size');
+    if(sha){
+      const digest=await crypto.subtle.digest('SHA-256',body);
+      const actual=Array.from(new Uint8Array(digest).slice(0,7),v=>v.toString(16).padStart(2,'0')).join('');
+      if(sha!==actual)throw Error('edition mismatch');
+    }
+    return JSON.parse(new TextDecoder().decode(body));
+  } finally {clearTimeout(stop);}
+}
+async function json(path,sha,origin=source,manual=false) {
   if(!/^(manifest|news|dates|symbols|days|day\/20\d\d-\d\d-\d\d|market\/[A-Z0-9.]{1,12})$/.test(path))throw Error('path');
-  if(sha && !/^[a-f0-9]{14}$/.test(sha))throw Error('edition');
-  const address='./data/'+path+'.json'+(sha?'?v='+sha:'');
-  if(sha && mem.has(address))return mem.get(address);
-  const response=await fetch(address,{cache:sha?'default':'no-cache',credentials:'omit',redirect:'error'});
-  if(!response.ok)throw Error('snapshot unavailable');
-  const data=await response.arrayBuffer();
-  if(sha && crypto.subtle){
-    const hash=await crypto.subtle.digest('SHA-256',data);
-    const actual=Array.from(new Uint8Array(hash).slice(0,7),v=>v.toString(16).padStart(2,'0')).join('');
-    if(sha!==actual)throw Error('mixed editions');
+  if(path!=='manifest' && !validHash(sha))throw Error('digest');
+  const key=path+':'+sha;
+  if(sha && mem.has(key))return mem.get(key);
+  const file=path+'.json';
+  // A shared time bucket bypasses an older 300-second CDN copy with one tiny manifest.
+  const query=sha?'v='+sha:'slot='+(manual?Date.now():Math.floor(Date.now()/30000));
+  let data;
+  if(origin==='local')data=await readJSON('./data/'+file+(sha?'?v='+sha:''),sha);
+  else {
+    try {data=await readJSON(rawRoot+file+'?'+query,sha);}
+    catch (error) {
+      if(Date.now()<fallbackUntil)throw error;
+      data=await readJSON(apiRoot+file+'?ref=live&'+query,sha,true);
+    }
   }
-  const d=JSON.parse(new TextDecoder().decode(data));
-  if(sha)mem.set(address,d);
-  return d;
+  if(sha) {
+    if(mem.size>86)mem.delete(mem.keys().next().value);
+    mem.set(key,data);
+  }
+  return data;
+}
+async function edition(origin,manual){
+  const meta=await json('manifest',null,origin,manual);
+  if(meta.version!==1 || !validHash(meta.edition) || !Number.isSafeInteger(meta.published))throw Error('edition');
+  if(snapshot && snapshot.published>meta.published)throw Error('older data');
+  if(snapshot?.edition===meta.edition)return {meta,origin};
+  const keys=['news','dates','symbols','days'];
+  const parts=await Promise.all(keys.map(k=>json(k,meta.files[k],origin)));
+  if(parts.some((arr,i)=>!Array.isArray(arr)||!arr.length||arr.length!==meta[['stories','events','symbols','days'][i]]))throw Error('partial dataset');
+  // Preload the currently selected detail before switching to a new generation.
+  const [news,dates,symbols,days]=parts;
+  const [route,query]=location.hash.slice(1).split('?'),parameters=new URLSearchParams(query);
+  if(route==='quant'){
+    const s=symbols.find(d=>d.symbol===parameters.get('sym'))||symbols[0];
+    await json('market/'+s.symbol,s.sha,origin);
+  }else if(route==='daily'){
+    const d=days.find(v=>v.date===parameters.get('day'))||days[0];
+    await json('day/'+d.date,d.sha,origin);
+  }
+  return {meta,origin,content:{news,dates,symbols,days}};
+}
+function nextStatus(isOld=false) {
+  const el=$('#update'),old=isOld||source==='local';
+  el.classList.toggle('stale',old);
+  el.textContent=(old?'上次快照 ':'同步 ')+at(snapshot.published);
+  el.dataset.edition=snapshot.edition;
+  el.dataset.origin=source;
+  el.title=(old?'最新数据暂不可用。':'本机每 5 分钟检查并同步变动。')+'快照生成于 '+at(snapshot.published,true)+' 北京时间';
 }
 async function refresh(manual=false) {
   if(fetching)return;
   fetching=true;
   const b=$('#refresh'); b.disabled=true;
   try {
-    const meta=await json('manifest');
-    if(meta.version!==1)throw Error('edition format');
-    if(snapshot?.edition===meta.edition){
+    let bundle;
+    try{bundle=await edition('live',manual);}
+    catch(err){
+      if(snapshot)throw err;
+      bundle=await edition('local',false);
+    }
+    const {meta,origin,content}=bundle;
+    const changing=!!snapshot;
+    snapshot=meta;source=origin;
+    nextStatus();
+    $('#notice').hidden=true;
+    if(!content) {
       if(manual){if(main.querySelector(':scope > .empty'))render();showNotice('已是最新发布的快照');}
       return;
     }
-    const parts=await Promise.all(['news','dates','symbols','days'].map(x=>json(x,meta.files[x])));
-    if(parts.some(arr=>!Array.isArray(arr)||!arr.length))throw Error('empty');
-    const [news,dates,symbols,days]=parts;
-    snapshot=meta;dataset={news,dates,symbols,days};
-    newsById=new Map(news.map(n=>[n.id,n]));
+    dataset=content;
+    newsById=new Map(dataset.news.map(n=>[n.id,n]));
     groupMap=new Map();
-    for(const item of news)for(const t of item.topics){
+    for(const item of dataset.news)for(const t of item.topics){
       const k=t.kind+'·'+t.name;
       if(!groupMap.has(k))groupMap.set(k,{key:k,name:t.name,kind:t.kind,items:[],symbols:new Set()});
       const g=groupMap.get(k);
       if(!g.items.includes(item))g.items.push(item);
-      for(const sym of t.symbols)if(symbols.some(s=>s.symbol===sym))g.symbols.add(sym);
+      for(const sym of t.symbols)if(dataset.symbols.some(s=>s.symbol===sym))g.symbols.add(sym);
     }
     topicRows=[...groupMap.values()].sort((a,b)=>Number(a.kind==='分类')-Number(b.kind==='分类') || b.items.length-a.items.length);
-    $('#update').textContent='快照 '+at(meta.published);
-    $('#update').title='镜像生成于 '+at(meta.published,true)+' 北京时间';
-    $('#notice').hidden=true;
-    render();
-    if(manual)showNotice('镜像已更新');
+    const y=window.scrollY,left=$('#symbols')?.scrollLeft,focus=document.activeElement;
+    const open=[...main.querySelectorAll('details[open] > summary')].map(a=>a.textContent);
+    const restore=focus?.id==='find'?[focus.selectionStart,focus.selectionEnd]:null;
+    const loc=location.hash;
+    await render(changing);
+    if(changing && loc===location.hash) {
+      for(const s of main.querySelectorAll('details > summary'))if(open.includes(s.textContent))s.parentElement.open=true;
+      if(restore && $('#find')){const field=$('#find');field.focus({preventScroll:true});field.setSelectionRange(...restore);}
+      if(left!=null && $('#symbols'))$('#symbols').scrollLeft=left;
+      window.scrollTo(0,y);
+    }
+    if(origin==='local')showNotice('暂时连不上数据分支，当前为网页随附快照。',true);
+    else if(manual)showNotice('镜像已更新');
   } catch {
     if(!snapshot){
       main.innerHTML=empty('暂时无法载入快照，请点击右上角刷新重试。');
       main.setAttribute('aria-busy','false');$('#update').textContent='加载失败';
-    } else showNotice('新快照未完整载入，继续显示上一版',true);
+    } else {nextStatus(true);showNotice('新快照未完整载入，继续显示上一版',true);}
   } finally {b.disabled=false;fetching=false;}
 }
 function spark(values,change,cls='') {
@@ -175,7 +249,15 @@ function restoreList(k) {
 function headMark(n) {
   return n.priority?pill(n.priority>=3?'头条 · 重点':'头条 · 关注','amber'):'';
 }
-function assessed(n) {return n.facts.length || n.sectors.length;}
+function assessed(n) {return n.facts.length || n.sectors.length || n.verdict || n.views?.length;}
+function judgment(n) {
+  if(!n.verdict && !n.views?.length)return '';
+  return `<section class="judgment"><div class="meta"><b>AI 研判</b><time>${n.analysisAt?at(n.analysisAt,true)+' 北京时间':''}</time></div>
+    ${n.verdict?`<p>${e(n.verdict)}</p>`:''}
+    ${(n.views||[]).map(v=>`<details><summary>${pill(v.stance,/涨|多/.test(v.stance)?'gain':/跌|空/.test(v.stance)?'loss':'')} ${e(v.name)} <small>${e(v.horizon)}</small></summary>
+      <p>${e(v.reason)}</p>${v.action?`<p class="muted">关注　${e(v.action)}</p>`:''}</details>`).join('')}
+    </section>`;
+}
 function newsStats() {
   const ns=dataset.news,tracks=ns.flatMap(n=>n.tracks).filter(t=>['命中','未命中'].includes(t.result));
   const hits=tracks.filter(x=>x.result==='命中').length;
@@ -198,7 +280,7 @@ function newsNav() {
 
 function storyRow(n,selected,where=tab,extra={}) {
   const source=distinct(n.sources.map(o=>o.source));
-  return `<a class="row" href="${href(where,{...extra,id:n.id})}"${active(selected)}>
+  return `<a class="row" data-story="${e(n.id)}" href="${href(where,{...extra,id:n.id})}"${active(selected)}>
     <div class="meta"><time>${stamp(n)}</time>${headMark(n)}${pill(n.category)}</div>
     <b class="rowtitle">${e(n.title)}</b>
     <div class="meta"><span class="clip">${e(source.slice(0,2).join('、'))}${source.length>2?' 等 '+source.length+' 家':''}</span>
@@ -225,6 +307,7 @@ function storyDetail(n,withBack=true) {
     <h1>${e(n.title)}</h1><div class="links">${n.sources.map(s=>external(s.url,s.source)).join('')}</div>
     ${n.facts.map(f=>`<p>${e(f)}</p>`).join('')}
     ${n.topics.length?`<div class="links">${n.topics.map(topicLink).join('')}</div>`:''}
+    ${judgment(n)}
     ${n.sectors.length?`<h2>板块影响 <small>AI 研判</small></h2>${n.sectors.map(impact).join('')}`:''}
     ${!assessed(n)?'<p class="muted">本次快照暂无研判，可打开上方新闻来源查看原文。</p>':''}
     ${symbols.length?`<h2>相关行情 <small>最近收盘</small></h2><div class="links">${symbols.map(s=>quoteLink(s)).join('')}</div>`:''}
@@ -388,7 +471,7 @@ function symbolRows(query,sym) {
     <button class="favorite${stars.has(r.symbol)?' marked':''}" type="button" data-star="${e(r.symbol)}" aria-pressed="${stars.has(r.symbol)}" aria-label="${stars.has(r.symbol)?'取消星标':'添加星标'} ${e(r.symbol)}">${icon('star',15)}</button>
     <a href="${href('quant',{sym:r.symbol,p:args.get('p')})}"${active(sym===r.symbol)}>
       <span><b>${e(r.symbol)}</b><small>${e(r.name)}</small></span>${spark(r.spark,r.change)}
-      <span class="numeric"><b>${price(r.close)}</b>${strongNum(r.change,pct(r.change))}</span>
+      <span class="numeric" title="${e(r.quote?.source||r.date)} ${r.quote?at(r.quote.time,true):'收盘'}"><b>${price(r.quote?.price??r.close)}</b>${r.quote&&Number.isFinite(r.quote.change)?strongNum(r.quote.change,pct(r.quote.change)):strongNum(r.change,pct(r.change))}</span>
     </a></div>`).join('')||empty(starsOnly?'本浏览器没有匹配的星标':'未收录该标的');
 }
 function wireSymbols(sym) {
@@ -446,7 +529,7 @@ async function quant(id) {
   const label=per==='line'?(data.resolution==='5m'?'5 分钟收盘':data.resolution==='1m'?'分钟收盘':'分时末笔'):clocks[per]+' 收盘';
   main.innerHTML=`<section class="terminal">
     <aside class="panel stocklist">
-     <div class="rowhead"><b title="列表按最近交易日收盘展示">收盘行情 <small>${dataset.symbols.length}</small></b><button id="starsOnly" aria-pressed="${starsOnly}" title="星标只保存在此浏览器">${icon('star',14)} 星标</button></div>
+     <div class="rowhead"><b title="优先显示本轮采集的报价，缺少时显示最近收盘">市场行情 <small>${dataset.symbols.length}</small></b><button id="starsOnly" aria-pressed="${starsOnly}" title="星标只保存在此浏览器">${icon('star',14)} 星标</button></div>
      <div class="filters">${search('搜索代码或名称',q)}</div>
      <div class="scroll" id="symbols">${symbolRows(q,symbol)}</div>
     </aside>
@@ -459,6 +542,7 @@ async function quant(id) {
       <div class="meta">${pill('快照','info')}<time>${at(lastTime,true)} 北京时间</time>
        <span>${e(per==='line'?data.tickSource:series.source)}</span>
        ${per!=='line'?e(series.quality):''}${per!==raw?'<small class="amber">所选周期暂无数据，已显示日 K</small>':''}</div>
+      ${selected.quote?`<div class="observed"><span>${e(selected.quote.observed||'最近报价')} <b>${price(selected.quote.price)}</b> ${Number.isFinite(selected.quote.change)?strongNum(selected.quote.change,pct(selected.quote.change)):''}</span><time>${at(selected.quote.time,true)} 北京时间</time> ${e(selected.quote.source)}</div>`:''}
       ${event?`<div class="context"><a href="${href('news',{id:event.id})}">${stamp(event,true)}　${e(event.title)}</a><a href="${href('quant',{sym:symbol,p:per})}" aria-label="清除事件标记">×</a></div>`:''}
       <nav class="tabs period" aria-label="图表周期">${periods.map(k=>`<a href="${href('quant',{...linkParams,p:k})}"${active(k===per)}>${clocks[k]}</a>`).join('')}
        ${per!=='line'?select('subchart','副图指标',[['macd','MACD'],['kdj','KDJ'],['volume','成交量']],chartMode):''}</nav>
@@ -480,7 +564,7 @@ async function quant(id) {
   draw();
   if($('#subchart'))$('#subchart').onchange=ev=>{chartMode=ev.target.value;draw();};
 }
-async function render() {
+async function render(preserve=false) {
   if(!dataset)return;
   const id=++revision;
   chartCleanup();chartCleanup=()=>{};
@@ -504,7 +588,7 @@ async function render() {
     else if(tab==='topics')topics();
     else if(tab==='tracking')tracking();
     else feed();
-    if(id===revision)window.scrollTo(0,0);
+    if(id===revision && preserve!==true)window.scrollTo(0,0);
   } catch {
     if(id===revision)main.innerHTML=empty('当前板块的快照暂不可用，请刷新重试。');
   } finally {if(id===revision)main.setAttribute('aria-busy','false');}
@@ -526,6 +610,6 @@ window.addEventListener('keydown',ev=>{
   if(ev.key.toLowerCase()==='f'&&!$('#full').hidden)$('#full').click();
 });
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
-setInterval(()=>{if(!document.hidden)refresh();},300000);
+setInterval(()=>{if(!document.hidden)refresh();},30000);
 refresh();
 })();

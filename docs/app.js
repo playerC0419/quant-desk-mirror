@@ -72,19 +72,23 @@ function showNotice(s,sticky=false) {
   clearTimeout(toastTimer); if(!sticky)toastTimer=setTimeout(()=>n.hidden=true,3500);
 }
 // The only remote targets are read-only JSON in this project's public data branch.
-const rawRoot='https://raw.githubusercontent.com/playerC0419/quant-desk-mirror/live/';
+const repository='https://raw.githubusercontent.com/playerC0419/quant-desk-mirror/';
+const rawRoot=repository+'live/';
+const headURL='https://api.github.com/repos/playerC0419/quant-desk-mirror/git/ref/heads/live';
+const validCommit=s=>typeof s==='string' && /^[0-9a-f]{40}$/.test(s);
+let headSlot=-1, pinnedMeta;
 const apiRoot='https://api.github.com/repos/playerC0419/quant-desk-mirror/contents/';
 let source='live',fallbackUntil=0;
 const validHash=h=>/^[a-f0-9]{14}$/.test(h);
 async function readJSON(address,sha,api=false) {
   const control=new AbortController();
-  const stop=setTimeout(()=>control.abort(),sha?13000:7000);
+  const stop=setTimeout(()=>control.abort(),api==='ref'?7400:api==='clock'?5200:sha?13000:7000);
   try {
     const response=await fetch(address,{cache:sha?'default':'no-cache',credentials:'omit',redirect:'error',
         referrerPolicy:'no-referrer',signal:control.signal,
-        headers:api?{'Accept':'application/vnd.github.raw+json'}:{}});
+        headers:api && api!=='clock'?{'Accept':api==='ref'?'application/vnd.github+json':'application/vnd.github.raw+json'}:{}});
     if(!response.ok) {
-      if(api&&(response.status===403||response.status===429))fallbackUntil=Date.now()+300000;
+      if(api && api!=='clock' && (response.status===403||response.status===429))fallbackUntil=Date.now()+300000;
       throw Error('data unavailable');
     }
     const body=await response.arrayBuffer();
@@ -97,21 +101,24 @@ async function readJSON(address,sha,api=false) {
     return JSON.parse(new TextDecoder().decode(body));
   } finally {clearTimeout(stop);}
 }
-async function json(path,sha,origin=source,manual=false) {
+async function json(path,sha,origin=source,manual=false,ref=snapshot?.ref) {
   if(!/^(manifest|news|dates|symbols|days|day\/20\d\d-\d\d-\d\d|market\/[A-Z0-9.]{1,12})$/.test(path))throw Error('path');
   if(path!=='manifest' && !validHash(sha))throw Error('digest');
   const key=path+':'+sha;
   if(sha && mem.has(key))return mem.get(key);
   const file=path+'.json';
-  // A shared time bucket bypasses an older 300-second CDN copy with one tiny manifest.
+  // Prefer an immutable revision. The branch URL is also available without GitHub API quota.
   const query=sha?'v='+sha:'slot='+(manual?Date.now():Math.floor(Date.now()/30000));
   let data;
   if(origin==='local')data=await readJSON('./data/'+file+(sha?'?v='+sha:''),sha);
   else {
-    try {data=await readJSON(rawRoot+file+'?'+query,sha);}
+    const root=validCommit(ref)?repository+ref+'/':rawRoot;
+    const object=sha && ref==='objects';
+    const target=object?'objects/'+sha+'.json':file+(validCommit(ref)?'':'?'+query);
+    try {data=await readJSON(root+target,sha);}
     catch (error) {
       if(Date.now()<fallbackUntil)throw error;
-      data=await readJSON(apiRoot+file+'?ref=live&'+query,sha,true);
+      data=await readJSON(apiRoot+file+'?ref='+(validCommit(ref)?ref:'live')+'&'+query,sha,true);
     }
   }
   if(sha) {
@@ -120,23 +127,55 @@ async function json(path,sha,origin=source,manual=false) {
   }
   return data;
 }
+async function latest(manual){
+  const now=Date.now();
+  // These small indexes share one Git blob. Each URL is reused after the CDN TTL.
+  // Every payload is fetched by version and verified before the page can change.
+  const key=String(Math.floor(now/30000)%20).padStart(2,'0');
+  try {
+    const current=await readJSON(rawRoot+'clock/'+key+'.json',null,'clock');
+    if(current.version===1 && validHash(current.edition) && Number.isSafeInteger(current.published) &&
+       (!snapshot || current.published>=snapshot.published) && (!manual || snapshot?.edition!==current.edition))
+      return {...current,ref:'objects'};
+  } catch { /* Use the commit reference if the public index is unreachable. */ }
+  // Check after publication and again mid-cycle. A GitHub branch URL may lag a commit
+  // even with a cold query string. Keep this probe well below the anonymous API budget.
+  const cycle=Math.floor((now-21000)/150000);
+  if(now>=fallbackUntil && (manual || cycle!==headSlot)){
+    headSlot=cycle;
+    try {
+      const head=await readJSON(headURL+'?slot='+(manual?now:cycle),null,'ref');
+      const ref=head.object?.sha;
+      if(head.ref!=='refs/heads/live'||!validCommit(ref))throw Error('invalid revision');
+      if(ref!==pinnedMeta?.ref){
+        const indexed=await json('manifest',null,'live',false,ref);
+        if(indexed.version!==1||!validHash(indexed.edition)||!Number.isSafeInteger(indexed.published))throw Error('invalid manifest');
+        pinnedMeta={...indexed,ref};
+      }
+      if(!snapshot||pinnedMeta.published>=snapshot.published)return pinnedMeta;
+    } catch { /* The public branch still works if this endpoint is unavailable. */ }
+  }
+  const branch=await json('manifest',null,'live',manual,null);
+  if(pinnedMeta && pinnedMeta.published>=branch.published)return pinnedMeta;
+  return {...branch,ref:null};
+}
 async function edition(origin,manual){
-  const meta=await json('manifest',null,origin,manual);
+  const meta=origin==='live'?await latest(manual):await json('manifest',null,origin,manual,null);
   if(meta.version!==1 || !validHash(meta.edition) || !Number.isSafeInteger(meta.published))throw Error('edition');
   if(snapshot && snapshot.published>meta.published)throw Error('older data');
   if(snapshot?.edition===meta.edition)return {meta,origin};
   const keys=['news','dates','symbols','days'];
-  const parts=await Promise.all(keys.map(k=>json(k,meta.files[k],origin)));
+  const parts=await Promise.all(keys.map(k=>json(k,meta.files[k],origin,false,meta.ref)));
   if(parts.some((arr,i)=>!Array.isArray(arr)||!arr.length||arr.length!==meta[['stories','events','symbols','days'][i]]))throw Error('partial dataset');
   // Preload the currently selected detail before switching to a new generation.
   const [news,dates,symbols,days]=parts;
   const [route,query]=location.hash.slice(1).split('?'),parameters=new URLSearchParams(query);
   if(route==='quant'){
     const s=symbols.find(d=>d.symbol===parameters.get('sym'))||symbols[0];
-    await json('market/'+s.symbol,s.sha,origin);
+    await json('market/'+s.symbol,s.sha,origin,false,meta.ref);
   }else if(route==='daily'){
     const d=days.find(v=>v.date===parameters.get('day'))||days[0];
-    await json('day/'+d.date,d.sha,origin);
+    await json('day/'+d.date,d.sha,origin,false,meta.ref);
   }
   return {meta,origin,content:{news,dates,symbols,days}};
 }

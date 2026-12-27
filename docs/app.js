@@ -329,6 +329,14 @@ function feed() {
   wireSearch(tab,()=>{rowScroll.set(tab,0);feed();});
   restoreList(tab);
 }
+function timelineJudgment(n,group) {
+  const view=(n.views||[]).find(x=>x.name===group.name);
+  if(view)return `<p>${pill(view.stance,'info')} ${e(view.reason)}</p>${view.action?`<p class="muted">关注　${e(view.action)}</p>`:''}`;
+  const sector=n.sectors.find(x=>x.name===group.name);
+  if(sector)return `<p>${pill(sector.direction)} ${e(sector.mechanism)}</p>`;
+  if(n.verdict)return `<p>${pill('AI 研判','info')} ${e(n.verdict)}</p>`;
+  return n.sectors[0]?`<p>${pill(n.sectors[0].direction)} ${e(n.sectors[0].mechanism)}</p>`:n.facts[0]?`<p>${e(n.facts[0])}</p>`:'';
+}
 function topics() {
   const {q,filter}=saved(tab);
   const groups=topicRows.filter(g=>(!filter||filter===g.kind)&&match(q,g.name,...g.symbols));
@@ -344,7 +352,7 @@ function topics() {
       <div class="timeline">${group.items.map(n=>`<section>
       <div class="meta"><time>${stamp(n,true)}</time>${headMark(n)}</div>
       <h3><a href="${href('news',{id:n.id})}">${e(n.title)} ${icon('arrow',14)}</a></h3>
-      ${n.sectors[0]?`<p>${pill(n.sectors[0].direction)} ${e(n.sectors[0].mechanism)}</p>`:n.facts[0]?`<p>${e(n.facts[0])}</p>`:''}
+      ${timelineJudgment(n,group)}
       <div class="links">${n.sources.map(s=>external(s.url,s.source)).join('')}
       ${[...group.symbols].slice(0,2).map(s=>`<a href="${href('quant',{sym:s,event:n.id})}" class="tag">${e(s)} 事件 K 线</a>`).join('')}</div>
       </section>`).join('')}</div>`:empty('暂无匹配的专题');
@@ -447,6 +455,9 @@ async function daily(id) {
       <small>交易日 ${e(r.closeDate)} · 北京时间 ${at(r.asof)}</small>
       ${select('day','日报日期',dataset.days.map(x=>x.date),day.date)}</div>
     ${macro.rows.length?`<section class="panel sentiment"><div><small>情绪与宏观</small><h2>${e(macro.title)}</h2></div><p>${e(macro.summary)}</p></section>`:''}
+    ${r.opinion?.verdict?`<section class="judgment"><div class="meta"><b>日报 AI 研判</b><time>${at(r.opinion.asof,true)} 北京时间</time></div>
+      <p>${e(r.opinion.verdict)}</p>${r.opinion.watch?`<p class="muted">关注　${e(r.opinion.watch)}</p>`:''}
+      ${r.opinion.reverse?`<p class="muted">改变判断的条件　${e(r.opinion.reverse)}</p>`:''}</section>`:''}
     <div class="daily-grid">
      <div class="stack">
       ${table('市场基准',r.market)}
